@@ -47,6 +47,15 @@ unsafe extern "C" {
     fn nv_rs_uvm_kvzalloc(size: usize) -> *mut c_void;
     fn nv_rs_uvm_kvfree(ptr: *mut c_void);
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
+    fn nv_rs_rmapi_os_page_dma_batch(
+        gpu_id: u32,
+        token: u64,
+        start_page: u64,
+        count: u64,
+        dmas_out: *mut u64,
+    ) -> u32;
+    fn nv_rs_uvm_sysmem_2m() -> bool;
+    fn nv_rs_uvm_sysmem_2m_log(gpu_id: u32, base: u64, length: u64, huge: u64, small: u64);
 }
 
 const MAX_RANGES: usize = 4096;
@@ -1249,10 +1258,58 @@ impl Backend for KernelUvmBackend {
             return Ok(map_res.err().unwrap_or(status::OK));
         }
         let start_page = offset / PAGE_4K;
+        // Local addition (not upstream): with uvm_sysmem_2m=1, a 2 MiB-aligned window whose 512 backing pages are
+        // DMA-contiguous and start on a 2 MiB boundary (a huge page) gets one 2 MiB PTE, as the video-memory and
+        // fault paths already do. Anything else, and every window when the parameter is off, takes the 4 KiB path.
+        let huge_ok = unsafe { nv_rs_uvm_sysmem_2m() };
+        let mut failed: Option<NvStatus> = None;
+        let mut huge_entries = 0u64;
+        let mut small_entries = 0u64;
+        // 512 DMA addresses = 4 KiB: too large for a kernel stack frame, so it lives on the heap
+        let dma_buf: *mut u64 = if huge_ok && length >= PAGE_2M {
+            unsafe { nv_rs_uvm_kvzalloc(512 * 8) }.cast()
+        } else {
+            ptr::null_mut()
+        };
         let mut cur = 0u64;
         while cur < length {
             let va = base + cur;
             let page_idx = cur / PAGE_4K;
+            if !dma_buf.is_null() && (va & (PAGE_2M - 1)) == 0 && (length - cur) >= PAGE_2M {
+                let got = unsafe {
+                    nv_rs_rmapi_os_page_dma_batch(
+                        tree.gpu_id,
+                        token_or_vram,
+                        start_page + page_idx,
+                        512,
+                        dma_buf,
+                    )
+                } == 0;
+                let dmas = unsafe { slice::from_raw_parts(dma_buf, 512) };
+                let first = dmas[0];
+                let contiguous = got
+                    && first != 0
+                    && (first & (PAGE_2M - 1)) == 0
+                    && dmas
+                        .iter()
+                        .enumerate()
+                        .all(|(i, &d)| d == first.wrapping_add((i as u64) * PAGE_4K));
+                if contiguous {
+                    let pte = mmu_v2::make_pte_4k_kind(first, false, prot, cached, kind);
+                    match tree.write_pte_2m(va, pte) {
+                        HugeMapResult::Mapped => {
+                            huge_entries += 1;
+                            cur += PAGE_2M;
+                            continue;
+                        }
+                        HugeMapResult::NoMemory => {
+                            failed = Some(status::NO_MEMORY);
+                            break;
+                        }
+                        HugeMapResult::HasSubtable => {}
+                    }
+                }
+            }
             let mut p = 0u64;
             if unsafe {
                 nv_rs_rmapi_os_page_dma(
@@ -1263,14 +1320,34 @@ impl Backend for KernelUvmBackend {
                 )
             } != 0
             {
-                return Ok(status::INVALID_ARGUMENT);
+                failed = Some(status::INVALID_ARGUMENT);
+                break;
             }
             if !tree.map_page_4k_kind(va, p, false, prot, cached, kind) {
-                return Ok(status::NO_MEMORY);
+                failed = Some(status::NO_MEMORY);
+                break;
             }
+            small_entries += 1;
             cur += PAGE_4K;
         }
+        if !dma_buf.is_null() {
+            unsafe { nv_rs_uvm_kvfree(dma_buf.cast()) };
+        }
+        if let Some(st) = failed {
+            // same outcome as before this change (the status goes back to the caller); with uvm_sysmem_2m on, also
+            // take out what was written so no stale 2 MiB entry outlives a failed call
+            if huge_ok {
+                tree.unmap_range(base, cur);
+                unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+            }
+            return Ok(st);
+        }
         unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+        if huge_ok && length >= (64 << 20) {
+            unsafe {
+                nv_rs_uvm_sysmem_2m_log(tree.gpu_id, base, length, huge_entries, small_entries)
+            };
+        }
         Ok(status::OK)
     }
 

@@ -43,6 +43,23 @@ extern u32 nv_rs_uvm_service_replayable_faults(u32 *pages_mapped_out, u32 *repla
                                                u64 *cancelled_va_out);
 
 static DEFINE_MUTEX(nv_rs_uvm_lock);
+
+/* Local addition (2026-12-05, not upstream): map pinned host memory with 2 MiB GPU PTEs where the backing pages are a
+ * DMA-contiguous, 2 MiB-aligned huge page. Default off; the 4 KiB path is unchanged when it is off. */
+static bool uvm_sysmem_2m;
+module_param(uvm_sysmem_2m, bool, 0444);
+MODULE_PARM_DESC(uvm_sysmem_2m,
+                 "UVM: map pinned host memory with 2 MiB GPU PTEs where the backing is a contiguous huge page (default: 0)");
+bool nv_rs_uvm_sysmem_2m(void);
+bool nv_rs_uvm_sysmem_2m(void) { return uvm_sysmem_2m; }
+
+/* One line per external host-memory mapping of at least 64 MiB: how much went in as 2 MiB entries. */
+void nv_rs_uvm_sysmem_2m_log(u32 gpu_id, u64 base, u64 length, u64 huge_entries, u64 small_entries);
+void nv_rs_uvm_sysmem_2m_log(u32 gpu_id, u64 base, u64 length, u64 huge_entries, u64 small_entries)
+{
+    pr_info("nvidia_rs: UVM host map gpu=0x%x va=0x%llx len=%llu MiB: %llu x 2 MiB + %llu x 4 KiB PTEs\n",
+            gpu_id, base, length >> 20, huge_entries, small_entries);
+}
 /* rmapi_node.c's lock, taken BEFORE nv_rs_uvm_lock where GPU state changes: UVM calls reach the RM objects of a GPU
  * run by GSP-RM (src/nvidia/kernel/gsp_route.rs) and GSP-RM's RPC channel, which the RM API node uses under its lock.
  * The RM API node pins user pages under its lock (nv_rs_rmapi_os_lock_user_pages: rmapi -> mmap_lock), and the kernel
