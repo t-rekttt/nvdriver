@@ -58,7 +58,7 @@ unsafe extern "C" {
     fn nv_rs_uvm_sysmem_2m_log(gpu_id: u32, base: u64, length: u64, huge: u64, small: u64);
 }
 
-const MAX_RANGES: usize = 4096;
+const MAX_RANGES: usize = 32768; // was 4096 (local change 2026-12-05, see /root/tools notes)
 const MAX_CHANNELS: usize = 1024;
 const MAX_MANAGED_BYTES: u64 = 256 * 1024 * 1024;
 const PAGE_4K: u64 = mmu_v2::PAGE_4K;

@@ -508,7 +508,7 @@ static int nv_rs_uvm_open(struct inode *inode, struct file *file)
     int err;
     (void)inode;
     if (nv_rs_uvm_file_align() > ARCH_KMALLOC_MINALIGN ||
-        nv_rs_uvm_file_size() > 4 * 1024 * 1024)
+        nv_rs_uvm_file_size() > 32 * 1024 * 1024) /* was 4 MiB; MAX_RANGES raised 4096 -> 32768 */
         return -EINVAL;
     handle = kzalloc(sizeof(*handle), GFP_KERNEL);
     if (!handle)
